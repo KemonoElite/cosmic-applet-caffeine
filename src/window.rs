@@ -2,8 +2,6 @@ use std::borrow::Cow;
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
-use crate::config::{Settings, SettingsStore};
-use crate::fl;
 use cosmic::app::Core;
 use cosmic::cosmic_theme::Spacing;
 use cosmic::iced::window::Id;
@@ -16,9 +14,23 @@ use zbus::blocking::connection::Builder as ConnectionBuilder;
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedFd as ZbusFd;
 
-const ID: &str = "com.github.codevardhan.caffeine-applet";
-const ON: &str = "com.github.codevardhan.caffeine-applet.On";
-const OFF: &str = "com.github.codevardhan.caffeine-applet.Off";
+use crate::config::{Settings, SettingsStore};
+use crate::fl;
+
+const APP_ID: &str = "com.github.codevardhan.caffeine-applet";
+const ICON_ON: &str = "com.github.codevardhan.caffeine-applet.On";
+const ICON_OFF: &str = "com.github.codevardhan.caffeine-applet.Off";
+const SETTINGS_VERSION: u64 = 1;
+
+const INHIBITOR_NAME: &str = "Caffeine Applet";
+const SESSION_REASON: &str = "Caffeine session active";
+
+const SCREENSAVER_NAME: &str = "org.freedesktop.ScreenSaver";
+/// cosmic-idle serves the interface at both paths; other desktops serve one.
+const SCREENSAVER_PATHS: [&str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenSaver"];
+/// zbus has no method timeout by default, and these calls run on the UI thread,
+/// so a wedged screensaver service would otherwise hang the whole panel.
+const SCREENSAVER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a caffeine session should stay active for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +40,8 @@ pub enum CaffeineDuration {
 }
 
 impl CaffeineDuration {
-    /// Rust picks the unit; Fluent picks the plural form. Languages with more
-    /// than English's two plural categories are handled by the `.ftl` alone.
+    /// Whole hours read as hours, anything else as minutes. The plural form is
+    /// chosen by the `.ftl`, so other languages need no code change.
     fn label(self) -> String {
         match self {
             Self::Minutes(minutes) if minutes % 60 == 0 => {
@@ -49,18 +61,97 @@ impl CaffeineDuration {
     }
 }
 
-/// Round up partial minutes so an active timer never reads zero early.
+/// Minutes left until `deadline`, rounded up so a running timer never reads zero early.
 fn countdown(deadline: Instant, now: Instant) -> String {
     let remaining = deadline.saturating_duration_since(now);
-    let seconds = remaining.as_secs();
-    let minutes =
-        seconds / 60 + u64::from(!seconds.is_multiple_of(60) || remaining.subsec_nanos() != 0);
-    fl!("countdown-minutes", minutes = minutes)
+    let whole_seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    fl!("countdown-minutes", minutes = whole_seconds.div_ceil(60))
 }
 
 /// Inline diagnostic text, padded to line up with the rows above it.
 fn error_row<'a>(message: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     cosmic::applet::padded_control(text::body(message)).into()
+}
+
+/// Takes a logind inhibitor lock, which stays held for as long as the returned fd is open.
+fn logind_inhibit(what: &str, why: &str) -> zbus::Result<OwnedFd> {
+    let fd: ZbusFd = Connection::system()?
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "Inhibit",
+            &(what, INHIBITOR_NAME, why, "block"),
+        )?
+        .body()
+        .deserialize()?;
+    Ok(fd.into())
+}
+
+/// Blocks idle actions and suspend for the duration of a Caffeine session.
+fn acquire_inhibit() -> zbus::Result<OwnedFd> {
+    logind_inhibit("idle:sleep", SESSION_REASON)
+}
+
+/// Blocks suspend and logind's reaction to closing the lid.
+fn acquire_lid_inhibit() -> zbus::Result<OwnedFd> {
+    logind_inhibit("sleep:handle-lid-switch", "Keep awake with lid closed")
+}
+
+/// A live `org.freedesktop.ScreenSaver` inhibit, released on drop.
+///
+/// Owns its bus connection on purpose: cosmic-idle discards every inhibitor
+/// whose unique bus name disappears, so closing the connection releases the
+/// inhibit even if `UnInhibit` fails or the process is killed before `Drop`
+/// runs. Not `Clone`, because a clone's drop would retire a cookie the original
+/// still holds.
+#[derive(Debug)]
+struct ScreenSaverInhibit {
+    conn: Connection,
+    cookie: u32,
+    /// The entry of [`SCREENSAVER_PATHS`] that answered, so `UnInhibit` reaches the same object.
+    path: &'static str,
+}
+
+impl Drop for ScreenSaverInhibit {
+    fn drop(&mut self) {
+        if let Err(err) = self.conn.call_method(
+            Some(SCREENSAVER_NAME),
+            self.path,
+            Some(SCREENSAVER_NAME),
+            "UnInhibit",
+            &(self.cookie,),
+        ) {
+            eprintln!(
+                "Failed to release the screensaver inhibit (closing the bus connection instead): {err}"
+            );
+        }
+    }
+}
+
+/// Asks the session's screensaver service to suppress blanking, locking and sleep.
+///
+/// On COSMIC this is the call that does the work: cosmic-idle ignores logind
+/// inhibitors, but one screensaver inhibit stops the timers behind screen-off,
+/// auto-lock and auto-suspend alike.
+fn acquire_screensaver_inhibit() -> zbus::Result<ScreenSaverInhibit> {
+    let conn = ConnectionBuilder::session()?
+        .method_timeout(SCREENSAVER_TIMEOUT)
+        .build()?;
+    let inhibit_at = |path: &'static str| {
+        conn.call_method(
+            Some(SCREENSAVER_NAME),
+            path,
+            Some(SCREENSAVER_NAME),
+            "Inhibit",
+            &(INHIBITOR_NAME, SESSION_REASON),
+        )
+        .map(|reply| (path, reply))
+    };
+    let [primary, fallback] = SCREENSAVER_PATHS;
+    let (path, reply) = inhibit_at(primary).or_else(|_| inhibit_at(fallback))?;
+    let cookie: u32 = reply.body().deserialize()?;
+    Ok(ScreenSaverInhibit { conn, cookie, path })
 }
 
 #[derive(Default)]
@@ -90,126 +181,11 @@ pub enum Message {
     Tick,
 }
 
-/// Ask logind for an idle+sleep inhibit lock.
-/// Returns an `OwnedFd` — the inhibit stays active as long as this fd is open.
-fn acquire_inhibit() -> Result<OwnedFd, Box<dyn std::error::Error>> {
-    let conn = Connection::system()?;
-    let reply: ZbusFd = conn
-        .call_method(
-            Some("org.freedesktop.login1"),
-            "/org/freedesktop/login1",
-            Some("org.freedesktop.login1.Manager"),
-            "Inhibit",
-            &(
-                "idle:sleep",
-                "Caffeine Applet",
-                "Caffeine session active",
-                "block",
-            ),
-        )?
-        .body()
-        .deserialize()?;
-
-    Ok(reply.into())
-}
-
-/// Prevent logind from suspending the system or reacting to a lid close.
-fn acquire_lid_inhibit() -> Result<OwnedFd, Box<dyn std::error::Error>> {
-    let conn = Connection::system()?;
-    let reply: ZbusFd = conn
-        .call_method(
-            Some("org.freedesktop.login1"),
-            "/org/freedesktop/login1",
-            Some("org.freedesktop.login1.Manager"),
-            "Inhibit",
-            &(
-                "sleep:handle-lid-switch",
-                "Caffeine Applet",
-                "Keep awake with lid closed",
-                "block",
-            ),
-        )?
-        .body()
-        .deserialize()?;
-
-    Ok(reply.into())
-}
-
-const SCREENSAVER_NAME: &str = "org.freedesktop.ScreenSaver";
-/// cosmic-idle serves the interface at both paths; other desktops serve one.
-const SCREENSAVER_PATHS: [&str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenSaver"];
-/// zbus defaults to *no* method timeout, and these calls run on the UI thread,
-/// so a wedged screensaver service would otherwise hang the whole panel.
-const SCREENSAVER_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// A live `org.freedesktop.ScreenSaver` inhibit.
-///
-/// Owns its bus connection on purpose: cosmic-idle watches `NameOwnerChanged`
-/// and discards every inhibitor belonging to a unique bus name that disappears,
-/// so closing this connection releases the inhibit even if `UnInhibit` fails or
-/// we are killed before `Drop` runs. Deliberately not `Clone` — a clone's drop
-/// would retire a cookie the original still believes it holds.
-#[derive(Debug)]
-struct ScreenSaverInhibit {
-    conn: Connection,
-    cookie: u32,
-    /// Whichever of `SCREENSAVER_PATHS` answered, so `UnInhibit` goes back to
-    /// the same object.
-    path: &'static str,
-}
-
-impl Drop for ScreenSaverInhibit {
-    fn drop(&mut self) {
-        // Best effort: `conn` is dropped immediately after this returns and the
-        // resulting disconnect releases the inhibit anyway.
-        if let Err(err) = self.conn.call_method(
-            Some(SCREENSAVER_NAME),
-            self.path,
-            Some(SCREENSAVER_NAME),
-            "UnInhibit",
-            &(self.cookie,),
-        ) {
-            eprintln!(
-                "Failed to release the screensaver inhibit (closing the bus connection instead): {err}"
-            );
-        }
-    }
-}
-
-/// Ask the session's screensaver service to suppress blanking, locking and sleep.
-///
-/// On COSMIC this is the call that actually does the work: cosmic-idle knows
-/// nothing about logind inhibitors, but one screensaver inhibit makes it tear
-/// down the idle timers behind screen-off, auto-lock and auto-suspend alike.
-fn acquire_screensaver_inhibit() -> Result<ScreenSaverInhibit, Box<dyn std::error::Error>> {
-    let conn = ConnectionBuilder::session()?
-        .method_timeout(SCREENSAVER_TIMEOUT)
-        .build()?;
-
-    let mut last_err = None;
-    for path in SCREENSAVER_PATHS {
-        match conn.call_method(
-            Some(SCREENSAVER_NAME),
-            path,
-            Some(SCREENSAVER_NAME),
-            "Inhibit",
-            &("Caffeine Applet", "Caffeine session active"),
-        ) {
-            Ok(reply) => {
-                let cookie: u32 = reply.body().deserialize()?;
-                return Ok(ScreenSaverInhibit { conn, cookie, path });
-            }
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.expect("SCREENSAVER_PATHS is never empty").into())
-}
-
 impl cosmic::Application for CaffeineApplet {
     type Executor = cosmic::SingleThreadExecutor;
     type Flags = ();
     type Message = Message;
-    const APP_ID: &'static str = ID;
+    const APP_ID: &'static str = APP_ID;
 
     fn core(&self) -> &Core {
         &self.core
@@ -219,77 +195,43 @@ impl cosmic::Application for CaffeineApplet {
         &mut self.core
     }
 
-    fn init(
-        core: Core,
-        _flags: Self::Flags,
-    ) -> (Self, cosmic::Task<cosmic::Action<Self::Message>>) {
-        let mut window = CaffeineApplet {
+    fn init(core: Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Self::Message>>) {
+        let mut applet = Self {
             core,
             ..Default::default()
         };
-        match SettingsStore::new(ID, 1) {
+        match SettingsStore::new(APP_ID, SETTINGS_VERSION) {
             Ok(config) => {
-                window.config = Some(config);
-                window.reload_settings();
+                applet.config = Some(config);
+                applet.reload_settings();
             }
             Err(err) => {
-                window.config_error = Some(fl!("error-open-settings", error = err));
+                applet.config_error = Some(fl!("error-open-settings", error = err.to_string()));
             }
         }
-        (window, Task::none())
+        (applet, Task::none())
     }
 
     fn on_close_requested(&self, id: Id) -> Option<Message> {
         Some(Message::PopupClosed(id))
     }
 
-    fn update(&mut self, message: Self::Message) -> cosmic::Task<cosmic::Action<Self::Message>> {
+    fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
         match message {
             Message::PopupClosed(id) => {
                 if self.popup == Some(id) {
                     self.popup = None;
                 }
             }
-            Message::TogglePopup => {
-                if self.popup.is_none() {
-                    self.reload_settings();
-                }
-                // Opened through libcosmic's surface actions rather than iced's
-                // raw `get_popup`, so libcosmic tracks the popup and applies the
-                // theme's frosted (blur) setting to it like the official applets.
-                return if let Some(id) = self.popup.take() {
-                    surface_task(destroy_popup(id))
-                } else {
-                    surface_task(app_popup::<Self>(
-                        |_| cosmic::surface::action::LiveSettings::default(),
-                        |app: &mut Self| {
-                            let new_id = Id::unique();
-                            app.popup = Some(new_id);
-                            app.core.applet.get_popup_settings(
-                                app.core.main_window_id().unwrap(),
-                                new_id,
-                                None,
-                                None,
-                                None,
-                            )
-                        },
-                        None,
-                    ))
-                };
-            }
+            Message::TogglePopup => return self.toggle_popup(),
             Message::Enable(choice) => {
-                if !self.enable(choice) {
-                    return Task::none();
-                }
-                if let Some(id) = self.popup.take() {
-                    return surface_task(destroy_popup(id));
+                if self.enable(choice) {
+                    return self.close_popup();
                 }
             }
             Message::Disable => {
                 self.disable();
-                if let Some(id) = self.popup.take() {
-                    return surface_task(destroy_popup(id));
-                }
+                return self.close_popup();
             }
             Message::ToggleInhibit => {
                 if self.is_active() {
@@ -299,23 +241,20 @@ impl cosmic::Application for CaffeineApplet {
                     self.enable(self.default_choice());
                 }
             }
-            Message::ToggleLidInhibit(enabled) => {
-                if enabled {
-                    if self.settings.dangerous_enable_closed_lid_control
-                        && self.lid_inhibit_fd.is_none()
-                    {
-                        self.finish_lid_inhibit(acquire_lid_inhibit());
-                    }
-                } else {
-                    self.lid_inhibit_fd = None;
-                    self.lid_inhibit_error = None;
+            Message::ToggleLidInhibit(true) => {
+                if self.settings.dangerous_enable_closed_lid_control
+                    && self.lid_inhibit_fd.is_none()
+                {
+                    self.finish_lid_inhibit(acquire_lid_inhibit());
                 }
             }
+            Message::ToggleLidInhibit(false) => self.release_lid_inhibit(),
             Message::Tick => {
-                if let Some(deadline) = self.deadline {
-                    if Instant::now() >= deadline {
-                        self.disable();
-                    }
+                if self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    self.disable();
                 }
             }
         }
@@ -332,13 +271,12 @@ impl cosmic::Application for CaffeineApplet {
 
     fn view(&self) -> Element<'_, Self::Message> {
         let icon = if self.is_active() || self.lid_inhibit_fd.is_some() {
-            ON
+            ICON_ON
         } else {
-            OFF
+            ICON_OFF
         };
-        // `icon_button` gives us the exact same geometry, symbolic recolor and
-        // `Button::AppletIcon` styling the official applets use. The button only
-        // captures left-click, so right-click falls through to the `mouse_area`.
+        // `icon_button` matches the official applets' geometry and styling. It
+        // only captures left-click, so right-click falls through to `mouse_area`.
         mouse_area(
             self.core
                 .applet
@@ -364,16 +302,44 @@ impl CaffeineApplet {
         match Settings::load(config) {
             Ok(settings) => {
                 if !settings.dangerous_enable_closed_lid_control {
-                    self.lid_inhibit_fd = None;
-                    self.lid_inhibit_error = None;
+                    self.release_lid_inhibit();
                 }
                 self.settings = settings;
                 self.config_error = None;
             }
             Err(err) => {
-                self.config_error = Some(fl!("error-load-settings", error = err));
+                self.config_error = Some(fl!("error-load-settings", error = err.to_string()));
             }
         }
+    }
+
+    /// Opens the popup through libcosmic's surface actions rather than iced's
+    /// raw `get_popup`, so libcosmic tracks it and applies the theme's blur.
+    fn toggle_popup(&mut self) -> Task<cosmic::Action<Message>> {
+        if let Some(id) = self.popup.take() {
+            return surface_task(destroy_popup(id));
+        }
+        let Some(parent) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        self.reload_settings();
+        surface_task(app_popup::<Self>(
+            |_| cosmic::surface::action::LiveSettings::default(),
+            move |app: &mut Self| {
+                let id = Id::unique();
+                app.popup = Some(id);
+                app.core
+                    .applet
+                    .get_popup_settings(parent, id, None, None, None)
+            },
+            None,
+        ))
+    }
+
+    fn close_popup(&mut self) -> Task<cosmic::Action<Message>> {
+        self.popup
+            .take()
+            .map_or_else(Task::none, |id| surface_task(destroy_popup(id)))
     }
 
     fn default_choice(&self) -> CaffeineDuration {
@@ -414,54 +380,20 @@ impl CaffeineApplet {
         }
     }
 
-    fn finish_lid_inhibit(&mut self, result: Result<OwnedFd, Box<dyn std::error::Error>>) {
-        match result {
-            Ok(fd) => {
-                self.lid_inhibit_fd = Some(fd);
-                self.lid_inhibit_error = None;
-            }
-            Err(err) => {
-                let error = err.to_string();
-                eprintln!("Failed to keep the system awake with lid closed: {error}");
-                self.lid_inhibit_error = Some(error);
-            }
-        }
-    }
-
-    /// True while a Caffeine session holds at least one of its main inhibitors.
-    /// The two are acquired and released together, so in practice they agree;
-    /// the `||` keeps the UI honest if that ever stops being true.
+    /// True while a session holds either main inhibitor. Both are taken and
+    /// released together, so this only disagrees with itself if that breaks.
     fn is_active(&self) -> bool {
         self.inhibit_fd.is_some() || self.screensaver_inhibit.is_some()
     }
 
-    fn finish_screensaver_inhibit(
-        &mut self,
-        result: Result<ScreenSaverInhibit, Box<dyn std::error::Error>>,
-    ) {
-        match result {
-            Ok(inhibit) => {
-                self.screensaver_inhibit = Some(inhibit);
-                self.inhibit_error = None;
-            }
-            Err(err) => {
-                eprintln!("Failed to inhibit the screensaver (is cosmic-idle running?): {err}");
-                self.inhibit_error = Some(fl!("error-screensaver", error = err.to_string()));
-            }
-        }
-    }
-
-    /// Acquire the inhibit locks (if not already held) and set the session.
-    /// Returns `false` if the session could not be started.
+    /// Starts or retargets a session, returning `false` if it could not start.
     ///
-    /// Two mechanisms, acquired and released together:
-    ///   * logind `idle:sleep` — portable, blocks suspend requested from
-    ///     elsewhere, and is the only thing that works off COSMIC. Fatal.
-    ///   * `org.freedesktop.ScreenSaver` — the only thing cosmic-idle listens
-    ///     to, so it is what actually stops blanking, locking and suspending on
-    ///     COSMIC. Optional: other desktops may not offer it and a logind-only
-    ///     session is still worth having, so a failure degrades with a warning
-    ///     rather than aborting.
+    /// Two inhibitors are taken together:
+    /// * logind `idle:sleep` blocks suspend from any source and is the only one
+    ///   that works outside COSMIC, so failing to get it aborts the session.
+    /// * `org.freedesktop.ScreenSaver` is what cosmic-idle obeys. Other desktops
+    ///   may lack it and a logind-only session is still useful, so failing to
+    ///   get it only leaves a warning.
     fn enable(&mut self, choice: CaffeineDuration) -> bool {
         if !self.is_active() {
             match acquire_inhibit() {
@@ -478,18 +410,49 @@ impl CaffeineApplet {
             self.finish_screensaver_inhibit(acquire_screensaver_inhibit());
         }
         self.active_choice = Some(choice);
-        self.deadline = choice.duration().map(|d| Instant::now() + d);
+        self.deadline = choice.duration().map(|duration| Instant::now() + duration);
         true
     }
 
-    /// Drop both inhibitors. `ScreenSaverInhibit::drop` sends `UnInhibit`;
-    /// closing its connection is the backstop if that call fails.
+    fn finish_screensaver_inhibit(&mut self, result: zbus::Result<ScreenSaverInhibit>) {
+        match result {
+            Ok(inhibit) => {
+                self.screensaver_inhibit = Some(inhibit);
+                self.inhibit_error = None;
+            }
+            Err(err) => {
+                eprintln!("Failed to inhibit the screensaver (is cosmic-idle running?): {err}");
+                self.inhibit_error = Some(fl!("error-screensaver", error = err.to_string()));
+            }
+        }
+    }
+
+    /// Ends the session. Dropping `screensaver_inhibit` sends `UnInhibit`.
     fn disable(&mut self) {
         self.inhibit_fd = None;
         self.screensaver_inhibit = None;
         self.inhibit_error = None;
         self.active_choice = None;
         self.deadline = None;
+    }
+
+    fn finish_lid_inhibit(&mut self, result: zbus::Result<OwnedFd>) {
+        match result {
+            Ok(fd) => {
+                self.lid_inhibit_fd = Some(fd);
+                self.lid_inhibit_error = None;
+            }
+            Err(err) => {
+                let error = err.to_string();
+                eprintln!("Failed to keep the system awake with lid closed: {error}");
+                self.lid_inhibit_error = Some(error);
+            }
+        }
+    }
+
+    fn release_lid_inhibit(&mut self) {
+        self.lid_inhibit_fd = None;
+        self.lid_inhibit_error = None;
     }
 
     fn menu_content(&self) -> Element<'_, Message> {
@@ -500,38 +463,21 @@ impl CaffeineApplet {
             ..
         } = cosmic::theme::spacing();
 
-        // Each inner `Vec` is one logical group. Empty groups are dropped below,
-        // then survivors are joined with one divider between each adjacent pair.
-        // That makes a leading, trailing or doubled divider structurally
-        // impossible, whichever conditional sections happen to be present.
-        let mut sections: Vec<Vec<Element<'_, Message>>> = Vec::new();
+        // One inner `Vec` per group. Empty groups are dropped and a single
+        // divider goes between each surviving pair, so a leading, trailing or
+        // doubled divider cannot happen whichever sections are present.
+        let mut sections: Vec<Vec<Element<'_, Message>>> = Vec::with_capacity(4);
 
-        // 1. Duration presets: a radio-like group. Always non-empty, because
-        //    `choices()` always appends `Indefinitely`.
         let now = Instant::now();
         sections.push(
             self.choices()
                 .into_iter()
-                .map(|choice| {
-                    let selected = self.active_choice == Some(choice);
-                    cosmic::applet::menu_button(text::body(self.choice_label(choice, now)))
-                        // `ListItem` now carries its own corner radii; `[0.0; 4]`
-                        // is what it hardcoded before, and matches `AppletMenu`'s
-                        // `radius_0` so the selected row keeps the same geometry.
-                        .class(if selected {
-                            cosmic::theme::Button::ListItem([0.0; 4])
-                        } else {
-                            cosmic::theme::Button::AppletMenu
-                        })
-                        .selected(selected)
-                        .on_press(Message::Enable(choice))
-                        .into()
-                })
+                .map(|choice| self.choice_row(choice, now))
                 .collect(),
         );
 
-        // 2. Terminal action. Identical `menu_button` geometry to the durations
-        //    above, so without a rule it reads as one more duration option.
+        // Same geometry as the duration rows, so it needs its own section to
+        // not read as one more duration.
         if self.is_active() {
             sections.push(vec![cosmic::applet::menu_button(text::body(fl!(
                 "end-session"
@@ -540,43 +486,26 @@ impl CaffeineApplet {
             .into()]);
         }
 
-        // 3. A persistent setting rather than a one-shot action, and a
-        //    `padded_control` with no hover affordance. The rule signals that
-        //    this row does not behave like the buttons above it.
+        // A persistent toggle rather than a one-shot action; the divider
+        // signals that it behaves differently from the buttons above.
         if self.settings.dangerous_enable_closed_lid_control {
             sections.push(vec![cosmic::applet::padded_control(settings::item(
                 fl!("lid-control"),
-                cosmic::widget::container(
-                    toggler(self.lid_inhibit_fd.is_some()).on_toggle(Message::ToggleLidInhibit),
-                ),
+                toggler(self.lid_inhibit_fd.is_some()).on_toggle(Message::ToggleLidInhibit),
             ))
             .into()]);
         }
 
-        // 4. Diagnostics, kept as one section so two simultaneous errors are not
-        //    split by a rule. Pushed unconditionally; the filter below drops it
-        //    when empty, so the guards are never duplicated.
-        let mut errors: Vec<Element<'_, Message>> = Vec::new();
-        if let Some(error) = &self.inhibit_error {
-            errors.push(error_row(error.as_str()));
-        }
-        if self.settings.dangerous_enable_closed_lid_control {
-            if let Some(error) = &self.lid_inhibit_error {
-                errors.push(error_row(fl!("error-lid-control", error = error.as_str())));
-            }
-        }
-        if let Some(error) = &self.config_error {
-            errors.push(error_row(error.as_str()));
-        }
-        sections.push(errors);
+        sections.push(self.error_rows());
 
-        // `menu_button`/`padded_control` already carry the horizontal menu
-        // padding, so the column only needs the vertical inset.
         let mut list = Column::new().padding([space_xxs, space_none]);
-        // `.filter()` MUST precede `.enumerate()` so the index counts
-        // *surviving* sections; reversed, an empty section would take index 0
-        // and let a leading divider through.
-        for (index, section) in sections.into_iter().filter(|s| !s.is_empty()).enumerate() {
+        // Filter before enumerating, so an empty first section cannot take
+        // index 0 and let a leading divider through.
+        for (index, section) in sections
+            .into_iter()
+            .filter(|section| !section.is_empty())
+            .enumerate()
+        {
             if index > 0 {
                 list = list.push(
                     cosmic::applet::padded_control(divider::horizontal::default())
@@ -587,11 +516,41 @@ impl CaffeineApplet {
         }
         list.into()
     }
+
+    fn choice_row(&self, choice: CaffeineDuration, now: Instant) -> Element<'_, Message> {
+        let selected = self.active_choice == Some(choice);
+        // `ListItem` with zero radii matches `AppletMenu`'s `radius_0`, so the
+        // selected row keeps the same shape as the others.
+        let class = if selected {
+            cosmic::theme::Button::ListItem([0.0; 4])
+        } else {
+            cosmic::theme::Button::AppletMenu
+        };
+        cosmic::applet::menu_button(text::body(self.choice_label(choice, now)))
+            .class(class)
+            .selected(selected)
+            .on_press(Message::Enable(choice))
+            .into()
+    }
+
+    /// Kept in one section so simultaneous errors are not split by a divider.
+    fn error_rows(&self) -> Vec<Element<'_, Message>> {
+        let lid_error = self
+            .lid_inhibit_error
+            .as_deref()
+            .filter(|_| self.settings.dangerous_enable_closed_lid_control)
+            .map(|error| error_row(fl!("error-lid-control", error = error)));
+        [
+            self.inhibit_error.as_deref().map(error_row),
+            lid_error,
+            self.config_error.as_deref().map(error_row),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 }
 
-// Tests live in tests/unit/window.rs.
-// #[path] lets Rust load them from there while keeping access to the
-// private functions/fields above via `use super::*`.
 #[cfg(test)]
 #[path = "../tests/unit/window.rs"]
 mod tests;

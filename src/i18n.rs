@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Provides localization support for this crate.
+//! Localization support backed by the embedded `i18n/` Fluent bundles.
 
 use std::sync::LazyLock;
 
@@ -11,44 +11,34 @@ use i18n_embed::{
 };
 use rust_embed::RustEmbed;
 
-/// Applies the requested language(s) to requested translations from the `fl!()` macro.
-pub fn init(requested_languages: &[LanguageIdentifier]) {
-    if let Err(why) = localizer().select(requested_languages) {
-        eprintln!("error while loading fluent localizations: {why}");
-    }
-    // `select` builds fresh bundles, which isolate again by default, so the
-    // call in `LANGUAGE_LOADER` does not carry over to them.
-    LANGUAGE_LOADER.set_use_isolating(false);
-}
-
-// Get the `Localizer` to be used for localizing this library.
-#[must_use]
-pub fn localizer() -> Box<dyn Localizer> {
-    Box::from(DefaultLocalizer::new(&*LANGUAGE_LOADER, &Localizations))
-}
-
 #[derive(RustEmbed)]
 #[folder = "i18n/"]
 struct Localizations;
 
+/// The loader `fl!` reads from. Starts on the fallback language until [`init`] runs.
 pub static LANGUAGE_LOADER: LazyLock<FluentLanguageLoader> = LazyLock::new(|| {
     let loader: FluentLanguageLoader = fluent_language_loader!();
-
     loader
         .load_fallback_language(&Localizations)
-        .expect("Error while loading fallback language");
-
-    // Fluent brackets every placeable in U+2068/U+2069 by default. The marks
-    // are invisible but they are real characters: they survive into the
-    // `String` we hand to the widgets, so they widen text measurements and
-    // break exact comparisons. Nothing here mixes writing directions mid
-    // sentence, so the protection costs more than it buys.
+        .expect("embedded fallback translations must load");
+    // Fluent wraps every placeable in invisible U+2068/U+2069 isolation marks.
+    // They end up in the widget text, skewing measurements and exact matches,
+    // and nothing in this applet mixes writing directions within a string.
     loader.set_use_isolating(false);
-
     loader
 });
 
-/// Request a localized string by ID from the i18n/ directory.
+/// Switches [`LANGUAGE_LOADER`] to the best match among `requested_languages`.
+pub fn init(requested_languages: &[LanguageIdentifier]) {
+    let localizer = DefaultLocalizer::new(&*LANGUAGE_LOADER, &Localizations);
+    if let Err(why) = localizer.select(requested_languages) {
+        eprintln!("error while loading fluent localizations: {why}");
+    }
+    // `select` builds fresh bundles that isolate again by default.
+    LANGUAGE_LOADER.set_use_isolating(false);
+}
+
+/// Looks up a localized string by message ID, with optional `name = value` arguments.
 #[macro_export]
 macro_rules! fl {
     ($message_id:literal) => {{

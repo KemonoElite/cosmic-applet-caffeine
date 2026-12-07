@@ -1,48 +1,61 @@
-#[cfg(test)]
-use cosmic::cosmic_config::ConfigSet;
-use cosmic::cosmic_config::{Config, ConfigGet, Error};
-use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub const KEY: &str = "settings";
-pub const DEFAULT_TEMPLATE: &str = include_str!("../resources/settings.ron");
+use cosmic::cosmic_config::{self, Config, ConfigGet};
+use serde::{Deserialize, Serialize};
 
-/// Keep the library reader and template destination on the same XDG path.
+const KEY: &str = "settings";
+const DEFAULT_TEMPLATE: &str = include_str!("../resources/settings.ron");
+const MAX_PRESETS: usize = 8;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("could not locate the user config directory")]
+    NoConfigDir,
+    #[error(transparent)]
+    Config(#[from] cosmic_config::Error),
+    #[error("could not write the settings template: {0}")]
+    Template(#[from] io::Error),
+    #[error("default_duration_minutes must be None or Some(positive minutes)")]
+    ZeroDefaultDuration,
+    #[error("duration_minutes must contain between 1 and {MAX_PRESETS} presets")]
+    PresetCount,
+    #[error("duration_minutes values must be greater than zero")]
+    ZeroPreset,
+    #[error("duration_minutes must not contain duplicates")]
+    DuplicatePreset,
+}
+
+/// The applet's settings file, shared by the `cosmic_config` reader and the
+/// commented template written on first launch.
 #[derive(Clone, Debug)]
 pub struct SettingsStore {
     config: Config,
-    path: PathBuf,
+    dir: PathBuf,
 }
 
 impl SettingsStore {
-    pub fn new(id: &str, version: u64) -> Result<Self, String> {
-        let root = dirs::config_dir().ok_or("Could not locate the user config directory")?;
+    pub fn new(id: &str, version: u64) -> Result<Self, SettingsError> {
+        let root = dirs::config_dir().ok_or(SettingsError::NoConfigDir)?;
         Self::with_root(id, version, &root)
     }
 
-    fn with_root(id: &str, version: u64, root: &Path) -> Result<Self, String> {
-        // Let Config validate the ID before using it to build the file path.
-        let config = Config::with_custom_path(id, version, root.to_path_buf())
-            .map_err(|err| err.to_string())?;
-        let path = root
-            .join("cosmic")
-            .join(id)
-            .join(format!("v{version}"))
-            .join(KEY);
-        Ok(Self { config, path })
+    fn with_root(id: &str, version: u64, root: &Path) -> Result<Self, SettingsError> {
+        // `Config` validates `id`, so build it before using `id` as a path component.
+        let config = Config::with_custom_path(id, version, root.to_path_buf())?;
+        let dir = root.join("cosmic").join(id).join(format!("v{version}"));
+        Ok(Self { config, dir })
     }
 
-    fn create_template(&self) -> Result<(), String> {
-        let parent = self.path.parent().ok_or("Invalid settings path")?;
-        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|err| err.to_string())?;
-        file.write_all(DEFAULT_TEMPLATE.as_bytes())
-            .map_err(|err| err.to_string())?;
-        match file.persist_noclobber(&self.path) {
+    /// Writes the commented default file unless one already exists.
+    fn create_template(&self) -> Result<(), SettingsError> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
+        file.write_all(DEFAULT_TEMPLATE.as_bytes())?;
+        match file.persist_noclobber(self.dir.join(KEY)) {
             Ok(_) => Ok(()),
-            // Another applet instance may have created it while we were loading.
-            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(err) => Err(err.to_string()),
+            // Another applet instance created it while we were loading.
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err.error.into()),
         }
     }
 }
@@ -66,60 +79,67 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<(), SettingsError> {
+        let presets = &self.duration_minutes;
         if self.default_duration_minutes == Some(0) {
-            return Err("default_duration_minutes must be None or Some(positive minutes)".into());
+            return Err(SettingsError::ZeroDefaultDuration);
         }
-        if self.duration_minutes.is_empty() || self.duration_minutes.len() > 8 {
-            return Err("duration_minutes must contain between 1 and 8 presets".into());
+        if !(1..=MAX_PRESETS).contains(&presets.len()) {
+            return Err(SettingsError::PresetCount);
         }
-        for (index, minutes) in self.duration_minutes.iter().enumerate() {
-            if *minutes == 0 {
-                return Err("duration_minutes values must be greater than zero".into());
-            }
-            if self.duration_minutes[..index].contains(minutes) {
-                return Err("duration_minutes must not contain duplicates".into());
-            }
+        if presets.contains(&0) {
+            return Err(SettingsError::ZeroPreset);
+        }
+        if presets
+            .iter()
+            .enumerate()
+            .any(|(index, minutes)| presets[..index].contains(minutes))
+        {
+            return Err(SettingsError::DuplicatePreset);
         }
         Ok(())
     }
 
-    pub fn load(store: &SettingsStore) -> Result<Self, String> {
+    /// Reads and validates the settings, writing the default template first
+    /// if the file does not exist yet.
+    pub fn load(store: &SettingsStore) -> Result<Self, SettingsError> {
         let settings = match store.config.get_local::<Self>(KEY) {
             Ok(settings) => settings,
-            Err(Error::NotFound) => {
+            Err(cosmic_config::Error::NotFound) => {
                 store.create_template()?;
-                // Read the winning file, which may belong to another instance.
-                store
-                    .config
-                    .get_local::<Self>(KEY)
-                    .map_err(|err| err.to_string())?
+                // Read back whichever file won, which may be another instance's.
+                store.config.get_local::<Self>(KEY)?
             }
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(err.into()),
         };
         settings.validate()?;
         Ok(settings)
     }
 
     #[cfg(test)]
-    pub fn save(&self, store: &SettingsStore) -> Result<(), String> {
+    pub fn save(&self, store: &SettingsStore) -> Result<(), SettingsError> {
+        use cosmic_config::ConfigSet;
+
         self.validate()?;
-        store.config.set(KEY, self).map_err(|err| err.to_string())
+        Ok(store.config.set(KEY, self)?)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// A settings store in a unique temporary directory, removed on drop.
     pub struct TestConfig {
         pub config: SettingsStore,
         pub path: PathBuf,
         root: PathBuf,
     }
+
     impl TestConfig {
         pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!(
@@ -136,6 +156,7 @@ pub(crate) mod tests {
             Self { config, path, root }
         }
     }
+
     impl Drop for TestConfig {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
@@ -180,6 +201,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn validate_names_the_rule_that_failed() {
+        let with_presets = |duration_minutes: Vec<u32>| Settings {
+            duration_minutes,
+            ..Settings::default()
+        };
+        assert!(matches!(
+            Settings {
+                default_duration_minutes: Some(0),
+                ..Settings::default()
+            }
+            .validate(),
+            Err(SettingsError::ZeroDefaultDuration)
+        ));
+        assert!(matches!(
+            with_presets(vec![]).validate(),
+            Err(SettingsError::PresetCount)
+        ));
+        assert!(matches!(
+            with_presets(vec![15, 0]).validate(),
+            Err(SettingsError::ZeroPreset)
+        ));
+        assert!(matches!(
+            with_presets(vec![15, 30, 15]).validate(),
+            Err(SettingsError::DuplicatePreset)
+        ));
+    }
+
+    #[test]
     fn omitted_fields_use_defaults() {
         let test = TestConfig::new();
         std::fs::write(&test.path, "(duration_minutes: [20, 45])").unwrap();
@@ -212,7 +261,7 @@ pub(crate) mod tests {
                 "dangerous_enable_closed_lid_control: true",
             );
         std::fs::write(&test.path, &contents).unwrap();
-        // Simulate a file appearing after a missing-file read in another instance.
+        // Another instance's file appears after this one saw it missing.
         test.config.create_template().unwrap();
         let settings = Settings::load(&test.config).unwrap();
         assert_eq!(settings.duration_minutes, vec![30, 60, 240]);
@@ -224,11 +273,11 @@ pub(crate) mod tests {
     #[test]
     fn concurrent_first_launches_read_one_complete_commented_template() {
         let test = TestConfig::new();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let barrier = Arc::new(Barrier::new(4));
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 let config = test.config.clone();
-                let barrier = barrier.clone();
+                let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
                     Settings::load(&config).unwrap()

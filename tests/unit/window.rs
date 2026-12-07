@@ -1,19 +1,16 @@
-//! Unit tests for `src/window.rs`.
+//! Unit tests for `src/window.rs`, mounted there with `#[path]` so they can
+//! reach private items.
 //!
-//! Loaded by the `#[path]` declaration at the bottom of that file, so
-//! `use super::*` gives access to private items like `CaffeineDuration`,
-//! `acquire_inhibit`, and the private fields of `CaffeineApplet`.
-//!
-//! Run with: cargo test
-//! Ignored (logind-dependent) tests: cargo test -- --include-ignored
+//! Tests that need logind or cosmic-idle are ignored by default; run them with
+//! `cargo test -- --include-ignored`.
 
 use super::*;
 use std::fs::File;
-static LID_INHIBIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use std::sync::Mutex;
 
-/// A stand-in inhibit fd that doesn't touch D-Bus/logind at all.
-/// Lets us test `update()` state transitions for an "already active"
-/// applet without a real system bus / logind session.
+static LID_INHIBIT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// A stand-in inhibit fd, so "already active" states need no D-Bus.
 fn dummy_fd() -> OwnedFd {
     File::open("/dev/null")
         .expect("opening /dev/null should always succeed")
@@ -39,7 +36,7 @@ fn a_second_ago() -> Instant {
         .expect("monotonic clock should be at least a second past its epoch")
 }
 
-//  CaffeineDuration::label ─
+// --- CaffeineDuration::label ---
 
 #[test]
 fn label_minutes15() {
@@ -93,7 +90,7 @@ fn labels_are_unique() {
     assert_eq!(labels.len(), original_len, "duplicate label found");
 }
 
-//  CaffeineDuration::duration ─
+// --- CaffeineDuration::duration ---
 
 #[test]
 fn duration_minutes15_is_15_minutes() {
@@ -115,7 +112,7 @@ fn duration_minutes30_is_30_minutes() {
 fn duration_hour1_is_60_minutes() {
     assert_eq!(
         CaffeineDuration::Minutes(60).duration(),
-        Some(Duration::from_mins(60))
+        Some(Duration::from_hours(1))
     );
 }
 
@@ -136,40 +133,22 @@ fn only_indefinite_has_no_duration() {
     }
 }
 
-#[test]
-fn timed_durations_increase_with_choice_order() {
-    let m15 = CaffeineDuration::Minutes(15).duration().unwrap();
-    let m30 = CaffeineDuration::Minutes(30).duration().unwrap();
-    let h1 = CaffeineDuration::Minutes(60).duration().unwrap();
-    assert!(m15 < m30, "15 minutes should be shorter than 30 minutes");
-    assert!(m30 < h1, "30 minutes should be shorter than 1 hour");
-}
-
-//  CaffeineApplet::default().choices() ─
+// --- CaffeineApplet::default().choices() ---
 
 #[test]
-fn all_contains_four_unique_variants() {
-    let all = CaffeineApplet::default().choices();
-    assert_eq!(all.len(), 4);
-    for (i, a) in all.iter().enumerate() {
-        for (j, b) in all.iter().enumerate() {
-            if i != j {
-                assert_ne!(a, b, "ALL contains a duplicate variant");
-            }
-        }
-    }
+fn default_choices_are_presets_in_order_then_indefinite() {
+    assert_eq!(
+        CaffeineApplet::default().choices(),
+        vec![
+            CaffeineDuration::Minutes(15),
+            CaffeineDuration::Minutes(30),
+            CaffeineDuration::Minutes(60),
+            CaffeineDuration::Indefinite,
+        ]
+    );
 }
 
-#[test]
-fn all_contains_every_expected_variant() {
-    let all = CaffeineApplet::default().choices();
-    assert!(all.contains(&CaffeineDuration::Minutes(15)));
-    assert!(all.contains(&CaffeineDuration::Minutes(30)));
-    assert!(all.contains(&CaffeineDuration::Minutes(60)));
-    assert!(all.contains(&CaffeineDuration::Indefinite));
-}
-
-//  CaffeineApplet::default ─
+// --- CaffeineApplet::default ---
 
 #[test]
 fn default_applet_has_no_active_session() {
@@ -183,7 +162,7 @@ fn default_applet_has_no_active_session() {
     assert!(app.deadline.is_none());
 }
 
-//  update(): Message::PopupClosed ─
+// --- update(): Message::PopupClosed ---
 
 #[test]
 fn popup_closed_clears_matching_id() {
@@ -222,14 +201,14 @@ fn popup_closed_on_already_closed_popup_is_noop() {
     assert!(app.popup.is_none());
 }
 
-//  update(): Message::Disable ─
+// --- update(): Message::Disable ---
 
 #[test]
 fn disable_clears_active_session() {
     let mut app = CaffeineApplet {
         inhibit_fd: Some(dummy_fd()),
         active_choice: Some(CaffeineDuration::Minutes(60)),
-        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        deadline: Some(Instant::now() + Duration::from_mins(1)),
         ..Default::default()
     };
 
@@ -266,7 +245,7 @@ fn disable_when_already_inactive_is_noop() {
     assert!(app.deadline.is_none());
 }
 
-//  update(): Message::Enable, already-active fd (no D-Bus needed) ─
+// --- update(): Message::Enable, already-active fd (no D-Bus needed) ---
 
 #[test]
 fn enable_when_already_active_updates_choice_without_reacquiring() {
@@ -315,14 +294,14 @@ fn enable_closes_popup_when_already_active() {
     assert!(app.popup.is_none());
 }
 
-//  update(): Message::Tick ─
+// --- update(): Message::Tick ---
 
 #[test]
 fn tick_before_deadline_leaves_session_active() {
     let mut app = CaffeineApplet {
         inhibit_fd: Some(dummy_fd()),
         active_choice: Some(CaffeineDuration::Minutes(15)),
-        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        deadline: Some(Instant::now() + Duration::from_mins(1)),
         ..Default::default()
     };
 
@@ -338,7 +317,6 @@ fn tick_after_deadline_clears_session() {
     let mut app = CaffeineApplet {
         inhibit_fd: Some(dummy_fd()),
         active_choice: Some(CaffeineDuration::Minutes(15)),
-        // Deadline already in the past.
         deadline: Some(a_second_ago()),
         ..Default::default()
     };
@@ -363,29 +341,7 @@ fn tick_with_no_deadline_is_noop() {
     assert!(app.deadline.is_none());
 }
 
-//  Message ─
-
-#[test]
-fn message_variants_are_debug_printable() {
-    // Sanity check only: make sure Debug is derivable/doesn't panic
-    // for the variants that are trivial to construct in a unit test.
-    assert_eq!(format!("{:?}", Message::Disable), "Disable");
-    assert_eq!(format!("{:?}", Message::Tick), "Tick");
-    assert!(
-        format!("{:?}", Message::Enable(CaffeineDuration::Minutes(60))).contains("Minutes(60)")
-    );
-}
-
-//  acquire_inhibit (logind required) ─
-
-/// Requires a running `org.freedesktop.login1` on the system bus.
-/// Run with: cargo test -- --include-ignored
-#[test]
-#[ignore = "requires org.freedesktop.login1 on the system bus"]
-fn acquire_inhibit_returns_valid_fd() {
-    let fd = acquire_inhibit().expect("should acquire inhibit fd");
-    drop(fd);
-}
+// --- acquire_inhibit (logind required) ---
 
 #[test]
 #[ignore = "requires org.freedesktop.login1 on the system bus"]
@@ -393,7 +349,6 @@ fn inhibit_fd_is_open_while_held_and_released_on_drop() {
     let fd = acquire_inhibit().expect("acquire");
     assert!(fd.try_clone().is_ok(), "fd should be open while held");
     drop(fd);
-    // Kernel guarantees the inhibit lock is released when the fd is closed.
 }
 
 #[test]
@@ -408,11 +363,7 @@ fn enable_from_scratch_acquires_inhibit_and_sets_deadline() {
     assert!(app.deadline.is_some());
 }
 
-//  Screensaver inhibit ─
-//
-// On COSMIC, cosmic-idle drives screen-off, auto-lock and auto-suspend, and it
-// consults `org.freedesktop.ScreenSaver` rather than logind. These cover the
-// policy around that second inhibitor; the ones needing a live bus are ignored.
+// --- Screensaver inhibit (what cosmic-idle obeys) ---
 
 #[test]
 fn screensaver_failure_degrades_instead_of_aborting_the_session() {
@@ -422,11 +373,9 @@ fn screensaver_failure_degrades_instead_of_aborting_the_session() {
         ..Default::default()
     };
 
-    app.finish_screensaver_inhibit(Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "no such name org.freedesktop.ScreenSaver",
-    )
-    .into()));
+    app.finish_screensaver_inhibit(Err(zbus::Error::Failure(
+        "no such name org.freedesktop.ScreenSaver".into(),
+    )));
 
     assert!(app.screensaver_inhibit.is_none());
     assert!(app
@@ -521,11 +470,11 @@ fn timer_expiry_releases_the_screensaver_inhibit_too() {
     assert!(app.screensaver_inhibit.is_none());
 }
 
-// Closed-lid mode is independent of ordinary Caffeine timers.
+// --- Closed-lid mode (independent of session timers) ---
 
 #[test]
 fn disabling_lid_mode_releases_its_fd_without_changing_timer() {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     let mut app = CaffeineApplet {
         lid_inhibit_fd: Some(dummy_fd()),
         inhibit_fd: Some(dummy_fd()),
@@ -561,11 +510,7 @@ fn timer_expiry_does_not_release_lid_inhibitor() {
 #[test]
 fn failed_lid_request_stays_off_and_successful_retry_clears_error() {
     let mut app = CaffeineApplet::default();
-    app.finish_lid_inhibit(Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "Lid inhibition denied",
-    )
-    .into()));
+    app.finish_lid_inhibit(Err(zbus::Error::Failure("Lid inhibition denied".into())));
     assert!(app.lid_inhibit_fd.is_none());
     assert!(app.lid_inhibit_error.as_deref().unwrap().contains("denied"));
 
@@ -577,8 +522,6 @@ fn failed_lid_request_stays_off_and_successful_retry_clears_error() {
 #[test]
 #[ignore = "requires org.freedesktop.login1 on the system bus"]
 fn lid_inhibitor_is_registered_and_released_on_drop() {
-    // Declared before the guard is taken: an item after a statement reads as
-    // though it runs there, when it is really hoisted to the whole scope.
     fn registered() -> bool {
         let conn = Connection::system().expect("system bus");
         let reply = conn
@@ -595,7 +538,7 @@ fn lid_inhibitor_is_registered_and_released_on_drop() {
         rows.iter().any(|(what, who, why, mode, _, pid)| {
             what.split(':').any(|part| part == "handle-lid-switch")
                 && what.split(':').any(|part| part == "sleep")
-                && who == "Caffeine Applet"
+                && who == INHIBITOR_NAME
                 && why == "Keep awake with lid closed"
                 && mode == "block"
                 && *pid == std::process::id()
@@ -672,7 +615,7 @@ fn reloading_presets_preserves_current_session_and_keeps_it_visible() {
     }
     .save(&test.config)
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     let mut app = CaffeineApplet {
         config: Some(test.config.clone()),
         inhibit_fd: Some(dummy_fd()),
@@ -706,7 +649,7 @@ fn disabled_feature_rejects_enable_messages_without_acquiring_an_inhibitor() {
 fn invalid_config_reload_keeps_last_good_values_and_running_timer() {
     let test = crate::config::tests::TestConfig::new();
     std::fs::write(&test.path, "broken").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     let mut app = CaffeineApplet {
         config: Some(test.config.clone()),
         inhibit_fd: Some(dummy_fd()),
